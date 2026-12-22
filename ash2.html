@@ -1,0 +1,295 @@
+/* eslint-disable */
+// Random Picture Swap — Off-duty gallery companion to ash.html
+//
+// Hover a photo and it flickers through the rest of the roll in a
+// random order, then settles back on its home frame. Two modes:
+//
+//   • forward  — one shuffled pass through the other frames on
+//     hover-enter, then back home. A `blocked` latch additionally
+//     suppresses overlapping runs until the pass finishes.
+//
+//   • pingpong — cycles continuously while hovered (re-shuffled every
+//     lap), settles back home on hover-leave.
+//
+// Per-frame class names (`.pic-N`) are load-bearing — each frame is
+// animated separately with `useAnimate` targeting them as selectors.
+// Don't rename them.
+//
+// Honors prefers-reduced-motion: renders the home frame statically
+// with no hover handlers and no animation registered.
+
+import * as React from "react"
+import { useEffect, useRef } from "react"
+import { useAnimate, useReducedMotion } from "framer-motion"
+
+export default function RandomPictureSwap(props: Props) {
+    props = { ...COMPONENT_DEFAULTS, ...props }
+    const {
+        images,
+        index,
+        mode,
+        reverse,
+        interval,
+        duration,
+        alt,
+        className,
+        style,
+        imgStyle,
+    } = props
+
+    const reduceMotion = useReducedMotion()
+    const [scope, animate] = useAnimate()
+    // Latch lives in a ref (not state) so engaging it doesn't re-run
+    // the effect below and wipe the in-flight flicker timers.
+    const blockedRef = useRef(false)
+    const timers = useRef<ReturnType<typeof setTimeout>[]>([])
+
+    const count = images ? images.length : 0
+    const home = count === 0 ? 0 : ((index % count) + count) % count
+
+    // Shuffle an arbitrary index array (copy). Source convention is
+    // sort(() => Math.random() - 0.5); match it (not Fisher-Yates).
+    const shuffleArray = (arr: number[]): number[] => {
+        const a = [...arr]
+        a.sort(() => Math.random() - 0.5)
+        return a
+    }
+
+    const clearTimers = () => {
+        for (const t of timers.current) clearTimeout(t)
+        timers.current = []
+    }
+    const later = (ms: number, fn: () => void) => {
+        timers.current.push(setTimeout(fn, ms))
+    }
+
+    // ---- Debounce machinery (shared by forward and pingpong) -------------
+    // leading + trailing, 100ms. If a handler fires multiple times within
+    // 100ms we run once immediately, queue a trailing call, and replay
+    // after the cooldown. Final state always wins.
+    const debouncedHoverStartRef = useRef<(() => void) | null>(null)
+    const debouncedHoverEndRef = useRef<(() => void) | null>(null)
+    const timerRefs = useRef<{
+        startTimer: ReturnType<typeof setTimeout> | null
+        startTrailing: boolean
+        endTimer: ReturnType<typeof setTimeout> | null
+        endTrailing: boolean
+    }>({
+        startTimer: null,
+        startTrailing: false,
+        endTimer: null,
+        endTrailing: false,
+    })
+
+    useEffect(() => {
+        if (reduceMotion || count < 2) return
+
+        const others: number[] = []
+        for (let k = 0; k < count; k++) {
+            if (k !== home) others.push(k)
+        }
+
+        // Park every frame except `idx` off-screen-ish (faded + offset);
+        // incoming frames animate from that parked state to rest.
+        const showOnly = (idx: number) => {
+            for (let k = 0; k < count; k++) {
+                if (k === idx) {
+                    animate(
+                        `.pic-${k}`,
+                        { opacity: 1, y: "0%", scale: 1 },
+                        { duration }
+                    )
+                } else {
+                    animate(
+                        `.pic-${k}`,
+                        {
+                            opacity: 0,
+                            y: reverse ? "6%" : "-6%",
+                            scale: 1.06,
+                        },
+                        { duration }
+                    )
+                }
+            }
+        }
+
+        // ---- Forward mode ------------------------------------------------
+        // One shuffled pass through the other frames, then home. Last
+        // step releases the `blocked` latch.
+        const runForward = () => {
+            if (blockedRef.current) return
+            blockedRef.current = true
+            clearTimers()
+            const order = shuffleArray(others)
+            for (let i = 0; i < order.length; i++) {
+                const idx = order[i]
+                later(i * interval * 1000, () => showOnly(idx))
+            }
+            later(order.length * interval * 1000, () => {
+                showOnly(home)
+                blockedRef.current = false
+            })
+        }
+
+        // ---- Ping-pong mode ----------------------------------------------
+        // No latch — cycle continuously while hovered, re-shuffling each
+        // lap. Hover-leave stops the cycle and settles home.
+        const runPingStart = () => {
+            clearTimers()
+            let lap = shuffleArray(others)
+            let step = 0
+            const tick = () => {
+                if (step >= lap.length) {
+                    lap = shuffleArray(others)
+                    step = 0
+                }
+                const idx = lap[step]
+                step += 1
+                showOnly(idx)
+                later(interval * 1000, tick)
+            }
+            tick()
+        }
+
+        const runPingEnd = () => {
+            clearTimers()
+            showOnly(home)
+        }
+
+        const wait = 100
+        const t = timerRefs.current
+
+        const startBody = mode === "pingpong" ? runPingStart : runForward
+        const endBody = runPingEnd
+
+        debouncedHoverStartRef.current = () => {
+            if (!t.startTimer) {
+                startBody()
+                t.startTimer = setTimeout(() => {
+                    if (t.startTrailing) startBody()
+                    t.startTrailing = false
+                    t.startTimer = null
+                }, wait)
+            } else {
+                t.startTrailing = true
+            }
+        }
+
+        debouncedHoverEndRef.current = () => {
+            if (!t.endTimer) {
+                endBody()
+                t.endTimer = setTimeout(() => {
+                    if (t.endTrailing) endBody()
+                    t.endTrailing = false
+                    t.endTimer = null
+                }, wait)
+            } else {
+                t.endTrailing = true
+            }
+        }
+
+        return () => {
+            clearTimers()
+            if (t.startTimer) clearTimeout(t.startTimer)
+            if (t.endTimer) clearTimeout(t.endTimer)
+            t.startTimer = null
+            t.endTimer = null
+            t.startTrailing = false
+            t.endTrailing = false
+            blockedRef.current = false
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [reduceMotion, count, home, mode, reverse, interval, duration, animate])
+
+    const hoverStart = () => {
+        debouncedHoverStartRef.current?.()
+    }
+    const hoverEnd = () => {
+        debouncedHoverEndRef.current?.()
+    }
+
+    // Static short-circuit — reduced motion, or fewer than 2 frames:
+    // render the home frame with no hover handlers.
+    const interactive = !reduceMotion && count >= 2
+
+    const handlers = !interactive
+        ? {}
+        : mode === "pingpong"
+          ? {
+                onMouseEnter: hoverStart,
+                onMouseLeave: hoverEnd,
+            }
+          : {
+                onMouseEnter: hoverStart,
+            }
+
+    if (count === 0) return null
+
+    const frameStyle = (k: number): React.CSSProperties => ({
+        position: "absolute",
+        inset: 0,
+        width: "100%",
+        height: "100%",
+        objectFit: "cover",
+        opacity: k === home ? 1 : 0,
+        ...imgStyle,
+    })
+
+    return (
+        <div
+            className={className}
+            style={{ position: "relative", overflow: "hidden", ...style }}
+        >
+            <span
+                ref={scope}
+                style={{ position: "absolute", inset: 0, display: "block" }}
+                {...handlers}
+            >
+                {images.map((img, k) => (
+                    <img
+                        key={k}
+                        src={img.src}
+                        alt={k === home ? alt : ""}
+                        aria-hidden={k !== home}
+                        draggable={false}
+                        loading="lazy"
+                        decoding="async"
+                        className={`pic-${k}`}
+                        style={frameStyle(k)}
+                    />
+                ))}
+            </span>
+        </div>
+    )
+}
+
+type GalleryImage = {
+    src: string
+    caption: string
+}
+
+type Props = {
+    /** Full roll of frames; the card's own photo lives at `index`. */
+    images: GalleryImage[]
+    /** Home frame — the photo this card settles on. */
+    index: number
+    mode: "forward" | "pingpong"
+    reverse: boolean
+    /** Seconds between frame swaps while flickering. */
+    interval: number
+    /** Seconds for each frame's fade/slide. */
+    duration: number
+    alt: string
+    className?: string
+    style?: React.CSSProperties
+    imgStyle?: React.CSSProperties
+}
+
+const COMPONENT_DEFAULTS = {
+    index: 0,
+    mode: "pingpong",
+    reverse: false,
+    interval: 0.16,
+    duration: 0.14,
+    alt: "Off-duty photo",
+}
